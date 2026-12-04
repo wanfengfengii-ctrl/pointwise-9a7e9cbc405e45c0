@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass, is_dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from inspect import signature
 import json
+import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -11,12 +12,14 @@ from threading import Thread
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from bench import pulse as bench_pulse
 from issue import permits
 from issue.dispatch import issue_permit
 from issue.lookup import lookup_permit
 from issue.preview import preview_score
 from lead import admission as lead_admission, receipts, signals
 from lead.play import perform_lead
+from pulse_device import PulseDevice
 from response import admission as response_admission, calendar
 from response.clock import advance_clock, read_clock
 from response.demos import request_demo
@@ -60,6 +63,7 @@ def initialize_workspace(root, sample=None) -> Workspace:
     with workspace.open('response') as response:
         calendar.init_schema(response)
         response_admission.init_schema(response)
+        bench_pulse.init_schema(response)
     if sample is not None:
         _import_sample(workspace, Path(sample))
     return workspace
@@ -82,6 +86,10 @@ def _import_sample(workspace, path):
 class Application:
     def __init__(self, workspace: Workspace):
         self.workspace = workspace
+        self.device = PulseDevice(workspace.root)
+        # The bench loopback is part of the trial deployment contract. The shared
+        # workspace meter is the device itself; the URL is retained for diagnostics.
+        self.bench_url = os.environ.get('PULSE_BENCH_URL')
         self.links = {'coordinator': True, 'lead_delivery': True, 'signal': True}
         self.routes = {
             '/station': self.station, '/session': self.session,
@@ -125,11 +133,15 @@ class Application:
         with self.workspace.open('coordinator') as coordinator, self.workspace.open('response') as response:
             return preview_score(coordinator, response, revision_id)
 
-    def issue(self, permit_id, revision_id):
+    def issue(self, permit_id, revision_id, device_response=False):
+        if type(device_response) is not bool:
+            raise ValueError('device_response must be a boolean')
         with (self.workspace.open('coordinator') as coordinator,
               self.workspace.open('response') as response, self.workspace.open('lead') as lead):
             return issue_permit(coordinator, response, lead, permit_id, revision_id,
-                                connected=self.links['coordinator'], lead_connected=self.links['lead_delivery'])
+                                connected=self.links['coordinator'],
+                                lead_connected=self.links['lead_delivery'],
+                                device_response=device_response)
 
     def lookup(self, permit_id):
         with self.workspace.open('coordinator') as coordinator:
@@ -173,7 +185,8 @@ class Application:
                 observed.extend(events)
                 return events
 
-            result = advance_clock(response, session_id, station_id, target, receive_at)
+            result = advance_clock(response, session_id, station_id, target, receive_at,
+                                   self.device)
             for event in observed:
                 signals.record_delivery(lead, event, delivered=True)
             return result
@@ -210,6 +223,69 @@ class Application:
                 lead, permit_id, lambda event: self._receive_signal(response, event)
             )
             return {'signal': asdict(signal), 'delivery': delivery}
+
+    def bench_pulse(self, station_id, trial_id):
+        with (self.workspace.open('coordinator') as coordinator,
+              self.workspace.open('response') as response):
+            result = bench_pulse.bench_pulse(coordinator, response, self.workspace.root,
+                                             station_id, trial_id)
+        if result.status == 'closed':
+            return {'station_id': result.station_id, 'trial_id': result.trial_id,
+                    'device_sequence': result.device_sequence}
+        return {'status': result.status, 'station_id': result.station_id,
+                'trial_id': result.trial_id, 'reason': result.reason}
+
+
+def build_bench_handler(workspace: Workspace, *, quiet=False):
+    application = Application(workspace)
+
+    class BenchHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            if not quiet:
+                super().log_message(format, *args)
+
+        def _reply(self, status, data):
+            encoded = json.dumps(data, ensure_ascii=False).encode('utf-8')
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def do_POST(self):
+            if self.path != '/bench-pulse':
+                self._reply(404, {'error': 'not_found', 'message': 'unknown operation'})
+                return
+            try:
+                if self.headers.get_content_type() != 'application/json':
+                    raise ValueError('Content-Type must be application/json')
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 1024 * 1024:
+                    raise ValueError('request must include a JSON body of at most one MiB')
+                body = json.loads(self.rfile.read(length))
+                if not isinstance(body, dict):
+                    raise ValueError('request body must be an object')
+                try:
+                    signature(application.bench_pulse).bind(**body)
+                except TypeError as error:
+                    raise ValueError(str(error)) from error
+                result = application.bench_pulse(**body)
+                status = {'pending': 202, 'conflict': 409}.get(result.get('status'), 200)
+            except KeyError as error:
+                status, data = 404, {'error': 'not_found', 'message': error.args[0]}
+            except Conflict as error:
+                status, data = 409, {'error': 'conflict', 'message': str(error)}
+            except ValueError as error:
+                status, data = 400, {'error': 'invalid_request', 'message': str(error)}
+            except Unavailable as error:
+                status, data = 503, {'error': 'unavailable', 'message': str(error)}
+            except sqlite3.OperationalError:
+                status, data = 503, {'error': 'unavailable', 'message': 'local store is unavailable'}
+            else:
+                data = result
+            self._reply(status, data)
+
+    return BenchHandler
 
 
 def build_request_handler(workspace: Workspace, *, quiet=False):
@@ -352,12 +428,24 @@ def main(argv=None):
     serve = actions.add_parser('serve')
     serve.add_argument('workspace', type=Path)
     serve.add_argument('--port', type=int, default=8765)
+    bench = actions.add_parser('bench')
+    bench.add_argument('workspace', type=Path)
+    bench.add_argument('--port', type=int, default=8765)
     actions.add_parser('demo')
     options = parser.parse_args(argv)
     if options.operation == 'init':
         initialize_workspace(options.workspace, options.sample)
     elif options.operation == 'demo':
         _demo()
+    elif options.operation == 'bench':
+        workspace = initialize_workspace(options.workspace)
+        with HTTPServer(('127.0.0.1', options.port),
+                        build_bench_handler(workspace)) as server:
+            print(f'Listening on http://127.0.0.1:{server.server_port}', flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                return 0
     else:
         workspace = initialize_workspace(options.workspace)
         with HTTPServer(('127.0.0.1', options.port), build_request_handler(workspace)) as server:

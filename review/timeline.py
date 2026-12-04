@@ -12,11 +12,13 @@ class TimelineEntry:
     action_id: str
     source_id: str
     permit_id: str | None
+    device_sequence: int | None = None
 
 
 def build_actual_timeline(result: Reconciliation, actions: tuple[ResponseActual, ...]) -> tuple[TimelineEntry, ...]:
     entries = [TimelineEntry(action.kind, action.beat, action.station_id, action.sequence,
-                             action.action_id, action.source_id, action.permit_id) for action in actions]
+                             action.action_id, action.source_id, action.permit_id,
+                             action.device_sequence) for action in actions]
     if result.lead is not None:
         lead = result.lead
         entries.append(TimelineEntry('lead', lead.beat, lead.lead_station, lead.sequence,

@@ -14,6 +14,7 @@ class Permit:
     response_station: str
     candidates: tuple[int, ...]
     fingerprint: str
+    device_response: bool = False
 
 
 def init_schema(connection):
@@ -35,9 +36,10 @@ def permit_fingerprint(permit: Permit) -> str:
     return sha256(encoded).hexdigest()
 
 
-def make_permit(permit_id: str, revision: ScoreRevision) -> Permit:
+def make_permit(permit_id: str, revision: ScoreRevision, *, device_response: bool = False) -> Permit:
     permit = Permit(require_id(permit_id, 'permit_id'), revision.revision_id, revision.session_id,
-                    revision.lead_station, revision.response_station, revision.candidates, '')
+                    revision.lead_station, revision.response_station, revision.candidates, '',
+                    device_response)
     return replace(permit, fingerprint=permit_fingerprint(permit))
 
 
@@ -49,6 +51,7 @@ def find_issued_permit(connection, permit_id) -> tuple[Permit, bool] | None:
         return None
     data = json.loads(row['original'])
     data['candidates'] = tuple(data['candidates'])
+    data.setdefault('device_response', False)
     return Permit(**data), bool(row['delivered'])
 
 

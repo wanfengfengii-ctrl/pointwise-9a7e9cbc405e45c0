@@ -33,6 +33,8 @@ class ResponseCommitment:
     lead_action_id: str | None
     lead_beat: int | None
     response_beat: int | None
+    device_response: bool = False
+    pulse_expected: int | None = None
 
 
 def init_schema(connection):
@@ -48,10 +50,20 @@ def init_schema(connection):
             lead_action_id TEXT,
             lead_beat INTEGER,
             response_beat INTEGER,
+            device_response INTEGER NOT NULL DEFAULT 0 CHECK (device_response IN (0, 1)),
+            pulse_expected INTEGER,
             CHECK ((lead_action_id IS NULL) = (lead_beat IS NULL)),
             CHECK (response_beat IS NULL OR lead_beat IS NOT NULL)
         )
     ''')
+    columns = {row[1] for row in connection.execute('PRAGMA table_info(response_commitments)')}
+    if 'device_response' not in columns:
+        connection.execute('''
+            ALTER TABLE response_commitments
+            ADD COLUMN device_response INTEGER NOT NULL DEFAULT 0
+        ''')
+    if 'pulse_expected' not in columns:
+        connection.execute('ALTER TABLE response_commitments ADD COLUMN pulse_expected INTEGER')
 
 
 def load_commitment(connection, session_id) -> ResponseCommitment | None:
@@ -61,6 +73,7 @@ def load_commitment(connection, session_id) -> ResponseCommitment | None:
         return None
     fields = dict(row)
     fields['candidates'] = tuple(json.loads(fields['candidates']))
+    fields['device_response'] = bool(fields.get('device_response', 0))
     return ResponseCommitment(**fields)
 
 
@@ -101,16 +114,25 @@ def accept_permit(connection, permit) -> AdmissionResult:
             return quote
         connection.execute('''
             INSERT INTO response_commitments (
-                permit_id, revision_id, session_id, lead_station, response_station, candidates, fingerprint
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                permit_id, revision_id, session_id, lead_station, response_station, candidates,
+                fingerprint, device_response
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ''', (permit.permit_id, permit.revision_id, permit.session_id, permit.lead_station,
-              permit.response_station, json.dumps(permit.candidates), permit.fingerprint))
+              permit.response_station, json.dumps(permit.candidates), permit.fingerprint,
+              int(permit.device_response)))
         return AdmissionResult('accepted', quote.opportunities, permit.permit_id, permit.fingerprint)
 
 
 def record_commitment_progress(connection, commitment: ResponseCommitment, *,
                                lead_action_id, lead_beat, response_beat) -> None:
     connection.execute('''
-        UPDATE response_commitments SET lead_action_id = ?, lead_beat = ?, response_beat = ?
+        UPDATE response_commitments
+        SET lead_action_id = ?, lead_beat = ?, response_beat = ?, pulse_expected = NULL
         WHERE permit_id = ?
     ''', (lead_action_id, lead_beat, response_beat, commitment.permit_id))
+
+
+def mark_pulse_pending(connection, commitment: ResponseCommitment, expected: int) -> None:
+    connection.execute('''
+        UPDATE response_commitments SET pulse_expected = ? WHERE permit_id = ?
+    ''', (expected, commitment.permit_id))

@@ -29,9 +29,9 @@ def deliver_issued_permit(coordinator, lead, permit_id, *, connected=True) -> Is
 
 
 def issue_permit(coordinator, response, lead, permit_id, revision_id, *,
-                 connected=True, lead_connected=True) -> IssueResult:
+                 connected=True, lead_connected=True, device_response=False) -> IssueResult:
     revision = get_revision(coordinator, revision_id)
-    proposed = make_permit(permit_id, revision)
+    proposed = make_permit(permit_id, revision, device_response=device_response)
     with transaction(coordinator):
         issued = find_issued_permit(coordinator, permit_id)
         if issued is not None:

@@ -20,6 +20,7 @@ class ResponseActual:
     kind: str
     source_id: str
     permit_id: str | None
+    device_sequence: int | None = None
 
 
 def init_schema(connection):
@@ -45,9 +46,13 @@ def init_schema(connection):
             kind TEXT NOT NULL CHECK (kind IN ('demo', 'response')),
             source_id TEXT NOT NULL,
             permit_id TEXT,
+            device_sequence INTEGER,
             UNIQUE (session_id, station_id, beat)
         );
     ''')
+    columns = {row[1] for row in connection.execute('PRAGMA table_info(response_actuals)')}
+    if 'device_sequence' not in columns:
+        connection.execute('ALTER TABLE response_actuals ADD COLUMN device_sequence INTEGER')
 
 
 def bind_response_session(connection, session_id, station_id):
@@ -104,13 +109,15 @@ def book_demo(connection, booking: DemoBooking) -> DemoBooking:
     return booking
 
 
-def append_actual(connection, session_id, station_id, beat, kind, source_id, permit_id=None) -> ResponseActual:
+def append_actual(connection, session_id, station_id, beat, kind, source_id, permit_id=None,
+                  device_sequence=None) -> ResponseActual:
     cursor = connection.execute('''
-        INSERT INTO response_actuals (session_id, station_id, beat, kind, source_id, permit_id)
-        VALUES (?, ?, ?, ?, ?, ?)
-    ''', (session_id, station_id, beat, kind, source_id, permit_id))
+        INSERT INTO response_actuals
+            (session_id, station_id, beat, kind, source_id, permit_id, device_sequence)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    ''', (session_id, station_id, beat, kind, source_id, permit_id, device_sequence))
     return ResponseActual(f'response-{cursor.lastrowid}', cursor.lastrowid, session_id, station_id,
-                          beat, kind, source_id, permit_id)
+                          beat, kind, source_id, permit_id, device_sequence)
 
 
 def read_response_actuals(connection, session_id, station_id) -> tuple[ResponseActual, ...]:

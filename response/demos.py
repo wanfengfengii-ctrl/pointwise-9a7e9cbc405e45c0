@@ -36,6 +36,11 @@ def request_demo(connection, session_id, station_id, demo_id, beat) -> DemoDecis
             current = max(current, commitment.lead_beat)
         if beat <= current:
             return DemoDecision('conflict', reason='demo_beat_not_future')
+        if commitment is not None and commitment.pulse_expected is not None:
+            # The response beat whose ownership is unconfirmed stays reserved and
+            # cannot be turned into a demonstration.
+            if beat in response_window(commitment.lead_beat):
+                return DemoDecision('conflict', reason='response_outcome_unconfirmed')
         occupied = read_occupied_beats(connection, session_id, station_id, after=closed)
         if beat in occupied:
             return DemoDecision('conflict', reason='demo_beat_occupied')
